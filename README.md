@@ -5,6 +5,14 @@ Home Assistant **MQTT Auto-Discovery** integration for the official [Echo VR Lau
 1. **`home-assistant` Launcher Plugin (`plugin/`)** — A Schema 2 WebAssembly plugin that runs inside the Echo VR Launcher UI, showing live server statuses, global and per-instance controls, and all Home Assistant / MQTT settings.
 2. **`echovr-ha-bridge` Companion Daemon (`bridge/`)** — A lightweight, standalone Rust background executable that reads the official launcher's `server-host` state (`servers.json`, `alive`, `servers/<name>/status.json`), controls server instances (`run`, `control`, `--server-host`), exposes a localhost-only HTTP API (`127.0.0.1:24780`) for the launcher plugin, and connects to your Home Assistant MQTT broker.
 
+## Quick Start
+
+1. Install the **Home Assistant** plugin in the Echo VR Launcher 
+(dev code: ```kmwkp-7cytq-27nek-t34hh-dbvrp-s```)
+2. Download `echovr-ha-bridge.exe` from [Releases](https://github.com/berggggg/echovr-home-assistant/releases/latest) and run it once. (It runs silently without a console window.)
+3. Open the **Home Assistant** tab in the Echo VR Launcher.
+4. Enter your Home Assistant MQTT broker host, port (default `1883`), and optional credentials, toggle **Start bridge with OS login** if desired, and click **Apply & Reconnect**.
+
 ## Home Assistant Entities (Auto-Discovered)
 
 Zero YAML required — once connected to your MQTT broker, an **Echo VR Server Host** device appears automatically in Home Assistant with:
@@ -22,13 +30,6 @@ Zero YAML required — once connected to your MQTT broker, an **Echo VR Server H
 | **Start All Servers** | `button` | Sets `run = true` on all configured instances and starts the supervisor if needed |
 | **Queue All for Shutdown** | `button` | Sets `run = false` on all instances — idle servers stop immediately, in-match servers finish their match then stop |
 | **Shutdown All Now** | `button` | Sets `run = false` and sends `stop-now` to all instances immediately |
-
-## Quick Start
-
-1. Install the **Home Assistant** plugin in the Echo VR Launcher (via dev code or Plugins page).
-2. Download `echovr-ha-bridge.exe` from [Releases](https://github.com/berggggg/echovr-home-assistant/releases/latest) and run it once. (It runs silently without a console window.)
-3. Open the **Home Assistant** tab in the Echo VR Launcher.
-4. Enter your Home Assistant MQTT broker host, port (default `1883`), and optional credentials, toggle **Start bridge with OS login** if desired, and click **Apply & Reconnect**.
 
 ## Building from Source
 
