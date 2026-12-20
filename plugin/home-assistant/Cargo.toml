@@ -1,0 +1,15 @@
+[package]
+name = "home-assistant"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Home Assistant MQTT Auto-Discovery integration for the Echo VR Launcher Server Host."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+echovr-plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true

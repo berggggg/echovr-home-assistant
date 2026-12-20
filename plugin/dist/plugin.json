@@ -1,0 +1,146 @@
+{
+  "schema": 2,
+  "id": "home-assistant",
+  "name": "Home Assistant",
+  "version": "0.1.0",
+  "author": "berg_",
+  "summary": "Connect your Echo VR Server Host to Home Assistant via MQTT Auto-Discovery: monitor live server states and start, queue shutdown, or stop instances.",
+  "description": "Publishes live Echo VR Server Host status (Stopped, Ready, In a match, Queued for shutdown, Error) and control buttons (Start All, Queue All for Shutdown, Shutdown All Now) to Home Assistant via MQTT Auto-Discovery using the lightweight local echovr-ha-bridge companion daemon.",
+  "icon": "plugin",
+  "wasm": "plugin.wasm",
+  "permissions": {
+    "net": [
+      "http://127.0.0.1:24780",
+      "https://github.com",
+      "typed"
+    ]
+  },
+  "settings": {
+    "store": {
+      "file": "settings.json",
+      "format": "json"
+    },
+    "sections": [
+      {
+        "title": "MQTT Broker",
+        "fields": [
+          {
+            "key": "mqtt_enabled",
+            "type": "bool",
+            "label": "Enable MQTT integration",
+            "default": true,
+            "style": "switch"
+          },
+          {
+            "key": "mqtt_host",
+            "type": "text",
+            "label": "Broker host",
+            "placeholder": "homeassistant.local or 192.168.1.10",
+            "help": "Hostname or IP address of your Home Assistant MQTT broker."
+          },
+          {
+            "key": "mqtt_port",
+            "type": "number",
+            "label": "Broker port",
+            "default": 1883,
+            "min": 1,
+            "max": 65535,
+            "integer": true,
+            "help": "Usually 1883 (TCP) or 8883 (TLS)."
+          },
+          {
+            "key": "mqtt_username",
+            "type": "text",
+            "label": "Username",
+            "placeholder": "Optional MQTT username"
+          },
+          {
+            "key": "mqtt_password",
+            "type": "secret",
+            "label": "Password",
+            "placeholder": "Optional MQTT password",
+            "help": "Leave blank to keep an existing saved password on the bridge."
+          },
+          {
+            "key": "mqtt_tls",
+            "type": "bool",
+            "label": "Use TLS (mqtts)",
+            "default": false,
+            "style": "switch"
+          }
+        ]
+      },
+      {
+        "title": "Home Assistant",
+        "fields": [
+          {
+            "key": "discovery_prefix",
+            "type": "text",
+            "label": "Discovery prefix",
+            "default": "homeassistant",
+            "help": "Must match Home Assistant's MQTT discovery prefix (default: homeassistant)."
+          },
+          {
+            "key": "base_topic",
+            "type": "text",
+            "label": "Base topic",
+            "default": "echovr_server_host",
+            "help": "MQTT topic prefix for state and command messages."
+          },
+          {
+            "key": "device_name",
+            "type": "text",
+            "label": "Device name",
+            "default": "Echo VR Server Host",
+            "help": "Friendly device name shown in Home Assistant."
+          },
+          {
+            "key": "device_id",
+            "type": "text",
+            "label": "Device ID",
+            "placeholder": "Auto-generated from PC name",
+            "help": "Optional stable unique ID (letters, numbers, underscores). Leave blank to use your PC name."
+          }
+        ]
+      },
+      {
+        "title": "Bridge",
+        "fields": [
+          {
+            "key": "autostart",
+            "type": "bool",
+            "label": "Start bridge with OS login",
+            "default": true,
+            "style": "switch",
+            "help": "Keeps Home Assistant connected even when the Echo VR Launcher window is closed."
+          },
+          {
+            "key": "bridge_url",
+            "type": "text",
+            "label": "Bridge URL",
+            "default": "http://127.0.0.1:24780",
+            "help": "Local HTTP address of echovr-ha-bridge."
+          },
+          {
+            "key": "launcher_exe",
+            "type": "text",
+            "label": "Launcher exe override",
+            "placeholder": "Auto-detected automatically",
+            "help": "Optional path to EchoVR_Launcher.exe (used when starting servers from Home Assistant while the launcher is closed)."
+          },
+          {
+            "key": "poll_interval_s",
+            "type": "number",
+            "label": "Poll interval",
+            "default": 3,
+            "min": 1,
+            "max": 60,
+            "integer": true,
+            "unit": "s",
+            "help": "How often the bridge checks server-host status files."
+          }
+        ]
+      }
+    ]
+  }
+}

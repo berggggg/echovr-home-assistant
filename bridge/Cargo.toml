@@ -1,0 +1,33 @@
+[package]
+name = "echovr-ha-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Local companion bridge connecting the Echo VR Launcher Server Host to Home Assistant via MQTT Auto-Discovery."
+
+[dependencies]
+anyhow = "1.0"
+dirs = "7.0"
+rumqttc = "0.24"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+tiny_http = "0.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

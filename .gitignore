@@ -1,0 +1,6 @@
+/bridge/target/
+/plugin/target/
+/plugin/dist/plugin.wasm
+/release/
+*.log
+*.part

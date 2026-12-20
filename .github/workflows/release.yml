@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install wasm-tools
+        shell: pwsh
+        run: |
+          $rel = Invoke-RestMethod "https://api.github.com/repos/bytecodealliance/wasm-tools/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -like "*x86_64-windows.zip" } | Select-Object -First 1
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile wasm-tools.zip
+          Expand-Archive -Path wasm-tools.zip -DestinationPath wasm-tools-bin -Force
+          $exe = Get-ChildItem wasm-tools-bin -Recurse -Filter "wasm-tools.exe" | Select-Object -First 1
+          Copy-Item $exe.FullName "$env:USERPROFILE\.cargo\bin\wasm-tools.exe" -Force
+      - name: Test bridge
+        run: cargo test --manifest-path bridge/Cargo.toml
+      - name: Build bridge and plugin
+        shell: pwsh
+        run: .\build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            release/echovr-ha-bridge.exe
+            release/home-assistant-*.zip
+            release/plugins.json
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test bridge
+        run: cargo test --manifest-path bridge/Cargo.toml
+      - name: Build Linux bridge
+        run: |
+          cargo build --release --manifest-path bridge/Cargo.toml
+          mkdir -p release
+          cp bridge/target/release/echovr-ha-bridge release/echovr-ha-bridge-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release/echovr-ha-bridge-linux-x86_64
+
+  publish:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
