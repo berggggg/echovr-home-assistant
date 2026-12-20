@@ -1,6 +1,6 @@
 [package]
 name = "echovr-ha-bridge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Local companion bridge connecting the Echo VR Launcher Server Host to Home Assistant via MQTT Auto-Discovery."

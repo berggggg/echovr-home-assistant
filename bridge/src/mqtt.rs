@@ -84,8 +84,8 @@ impl ActiveSession {
         json!({
             "identifiers": [self.cfg.effective_device_id()],
             "name": self.cfg.effective_device_name(),
-            "manufacturer": "Echo VR Community",
-            "model": "Echo VR Launcher Server Host",
+            "manufacturer": "berg_",
+            "model": "Echo VR Server Host",
             "sw_version": BRIDGE_VERSION,
         })
     }
