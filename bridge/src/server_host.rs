@@ -1,23 +1,19 @@
-//! Official Echo VR Launcher Server Host reader & controller.
+//! Echo VR Launcher Server Host reader & controller (supports both Echo-RS and legacy nEVR).
 //!
-//! Reads and controls the official launcher's nEVR server host data folder:
+//! Reads and controls the launcher's server host data folder:
 //! - Windows: `%LOCALAPPDATA%\EchoVR_Launcher\server-host\`
 //! - Linux:   `~/.local/share/EchoVR_Launcher/server-host/`
 //!
-//! File protocol (matches `marshmallow-mia/EchoVR_Launcher` `src/core/server_host/`):
-//! - `servers.json`: server list with each server's `name`, `port`, `run`, `regions`, `guilds`, etc.
-//! - `alive`: Unix timestamp rewritten every 5 s while `EchoVR_Launcher --server-host` runs (fresh <= 20 s).
-//! - `servers/<name>/status.json`: per-server state written every 15 s (fresh <= 45 s).
-//! - `servers/<name>/control`: newline-delimited commands (`restart`, `stop-now`, `apply`).
-//!
-//! Operations:
-//! - **Queue all for shutdown**: sets `run = false` on every server in `servers.json` (preserving
-//!   all other fields verbatim). The official supervisor stops idle servers immediately and waits
-//!   for in-match servers (`in_session`) to finish their match before exiting without restart.
-//! - **Shutdown all now**: sets `run = false` on every server AND appends `stop-now` to each
-//!   server's `control` file so the supervisor interrupts active matches immediately.
-//! - **Start all**: sets `run = true` on every server AND spawns `EchoVR_Launcher --server-host`
-//!   if the supervisor is not already running.
+//! Supported protocols (auto-detected):
+//! 1. **Echo-RS (`rust-server-host` plugin):**
+//!    - `config.json`: `server_count`, `udp_port`, `frame_hz`, `region`, `guilds`, `want_running`, etc.
+//!    - `alive`: Unix timestamp rewritten while `EchoVR_Launcher --server-host` runs (fresh <= 20 s).
+//!    - `supervisor-status.json`: Echo-RS supervisor state (`stopped`, `starting`, `running`,
+//!      `draining`, `updating`, `backoff`, `failed`), `version`, `pid`, `restarts`, `last_error`.
+//!    - `server-status.json`: live per-instance match/player status written by `echo-rust-server`.
+//!    - `control`: newline-delimited JSON commands (`{"cmd":"start"}`, `{"cmd":"drain"}`, `{"cmd":"stop"}`).
+//! 2. **Legacy nEVR (`servers.json`):**
+//!    - `servers.json`, `alive`, `servers/<name>/status.json`, and `servers/<name>/control`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -168,12 +164,15 @@ pub struct ServerSnapshot {
     pub sign_in_url: String,
 }
 
-/// Complete snapshot of the official Echo VR Launcher Server Host.
+/// Complete snapshot of the Echo VR Launcher Server Host (Echo-RS or legacy nEVR).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostSnapshot {
     pub timestamp: i64,
     pub data_dir: String,
     pub data_dir_found: bool,
+    /// Detected server host backend: `"echo_rs"`, `"nevr"`, or `"none"`.
+    #[serde(default)]
+    pub backend: String,
     pub supervisor_running: bool,
     pub state: HostState,
     pub state_label: String,
@@ -214,8 +213,442 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Reads the live snapshot of the official Echo VR Launcher server host at `dir`.
+// ---- Echo-RS schema types ----
+
+const ECHO_RS_SUPERVISOR_FRESH_S: i64 = 20;
+const ECHO_RS_LIVE_FRESH_S: i64 = 30;
+const ECHO_RS_MAX_SERVERS: u16 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    EchoRs,
+    LegacyNevr,
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct EchoRsConfig {
+    server_count: u16,
+    udp_port: u16,
+    frame_hz: u16,
+    region: String,
+    guilds: String,
+    public_ip: String,
+    use_playit: bool,
+    playit_tunnels: String,
+    want_running: bool,
+}
+
+impl Default for EchoRsConfig {
+    fn default() -> Self {
+        Self {
+            server_count: 4,
+            udp_port: 6792,
+            frame_hz: 120,
+            region: "default".into(),
+            guilds: String::new(),
+            public_ip: String::new(),
+            use_playit: false,
+            playit_tunnels: String::new(),
+            want_running: false,
+        }
+    }
+}
+
+impl EchoRsConfig {
+    fn effective_server_count(&self) -> usize {
+        let wanted = self.server_count.clamp(1, ECHO_RS_MAX_SERVERS) as usize;
+        if self.use_playit {
+            let tunnels = count_playit_tunnels(&self.playit_tunnels);
+            if tunnels > 0 {
+                return wanted.min(tunnels);
+            }
+        }
+        wanted
+    }
+}
+
+fn count_playit_tunnels(text: &str) -> usize {
+    let mut total = 0usize;
+    for entry in text
+        .split([',', ' ', '\n', '\r', '\t', ';'])
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+    {
+        let g = entry.trim_start_matches("udp://");
+        let Some((host, ports)) = g.rsplit_once(':') else {
+            continue;
+        };
+        if host.is_empty() {
+            continue;
+        }
+        let port = |p: &str| p.trim().parse::<u16>().ok().filter(|&p| p > 0);
+        match ports.split_once('-') {
+            Some((a, b)) => {
+                if let (Some(a), Some(b)) = (port(a), port(b)) {
+                    if b >= a && b - a < ECHO_RS_MAX_SERVERS {
+                        total += usize::from(b - a) + 1;
+                    }
+                }
+            }
+            None => {
+                if port(ports).is_some() {
+                    total += 1;
+                }
+            }
+        }
+    }
+    total
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum EchoRsSupervisorState {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Draining,
+    Updating,
+    Backoff,
+    Failed,
+}
+
+impl EchoRsSupervisorState {
+    fn is_live(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Draining)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct EchoRsSupervisorStatus {
+    state: EchoRsSupervisorState,
+    since: i64,
+    updated: i64,
+    pid: u32,
+    version: String,
+    restarts: u32,
+    last_error: String,
+    next_start: i64,
+}
+
+impl EchoRsSupervisorStatus {
+    fn fresh(&self, now: i64) -> bool {
+        self.updated > 0 && (now - self.updated).abs() <= ECHO_RS_SUPERVISOR_FRESH_S
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct EchoRsLiveStatus {
+    updated: u64,
+    servers: Vec<EchoRsLiveInstance>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct EchoRsLiveInstance {
+    instance: u64,
+    port: u16,
+    session: Option<EchoRsLiveSession>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct EchoRsLiveSession {
+    mode: String,
+    map: String,
+    lobby: String,
+    players: Vec<EchoRsLivePlayer>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+struct EchoRsLivePlayer {
+    #[allow(dead_code)]
+    name: String,
+}
+
+fn has_echo_rs_binary(dir: &Path) -> bool {
+    dir.join("bin/echo-rust-server.exe").is_file() || dir.join("bin/echo-rust-server").is_file()
+}
+
+fn detect_backend(dir: &Path, now: i64) -> BackendKind {
+    if !dir.is_dir() {
+        return BackendKind::None;
+    }
+    let has_echo_rs_files = dir.join("config.json").is_file()
+        || dir.join("supervisor-status.json").is_file()
+        || has_echo_rs_binary(dir);
+    let has_legacy = dir.join("servers.json").is_file();
+
+    match (has_echo_rs_files, has_legacy) {
+        (true, false) => BackendKind::EchoRs,
+        (false, true) => BackendKind::LegacyNevr,
+        (false, false) => BackendKind::None,
+        (true, true) => {
+            // If Echo-RS supervisor status is fresh, prefer Echo-RS.
+            let sup: Option<EchoRsSupervisorStatus> =
+                std::fs::read_to_string(dir.join("supervisor-status.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok());
+            if sup.is_some_and(|s| s.fresh(now)) {
+                return BackendKind::EchoRs;
+            }
+            // Otherwise prefer whichever config/status file was modified more recently.
+            let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let echo_t = mtime(dir.join("supervisor-status.json"))
+                .or_else(|| mtime(dir.join("config.json")));
+            let legacy_t = mtime(dir.join("servers.json"));
+            match (echo_t, legacy_t) {
+                (Some(e), Some(l)) if e >= l => BackendKind::EchoRs,
+                (Some(_), None) => BackendKind::EchoRs,
+                _ => BackendKind::LegacyNevr,
+            }
+        }
+    }
+}
+
+/// Reads the live snapshot of the Echo VR Launcher server host (Echo-RS or legacy nEVR) at `dir`.
 pub fn read_snapshot(dir: &Path, now: i64) -> HostSnapshot {
+    match detect_backend(dir, now) {
+        BackendKind::EchoRs => read_echo_rs_snapshot(dir, now),
+        BackendKind::LegacyNevr => read_legacy_snapshot(dir, now),
+        BackendKind::None => HostSnapshot {
+            timestamp: now,
+            data_dir: dir.display().to_string(),
+            data_dir_found: false,
+            backend: "none".into(),
+            supervisor_running: false,
+            state: HostState::NoServers,
+            state_label: HostState::NoServers.label().to_string(),
+            total_servers: 0,
+            active_servers: 0,
+            ready_servers: 0,
+            in_match_servers: 0,
+            draining_servers: 0,
+            starting_servers: 0,
+            stopping_servers: 0,
+            error_servers: 0,
+            stopped_servers: 0,
+            total_matches: 0,
+            servers: Vec::new(),
+        },
+    }
+}
+
+fn read_echo_rs_snapshot(dir: &Path, now: i64) -> HostSnapshot {
+    let cfg: EchoRsConfig = std::fs::read_to_string(dir.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let sup: EchoRsSupervisorStatus = std::fs::read_to_string(dir.join("supervisor-status.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let live_raw: Option<EchoRsLiveStatus> =
+        std::fs::read_to_string(dir.join("server-status.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+
+    let alive_file_fresh = std::fs::read_to_string(dir.join("alive"))
+        .ok()
+        .and_then(|t| t.trim().parse::<i64>().ok())
+        .is_some_and(|at| (now - at).abs() <= ALIVE_FRESH_WINDOW_S);
+    let sup_fresh = sup.fresh(now);
+    let supervisor_running = alive_file_fresh || sup_fresh;
+
+    let live_fresh = live_raw.as_ref().filter(|l| {
+        sup_fresh
+            && sup.state.is_live()
+            && l.updated > 0
+            && (now - l.updated as i64).abs() <= ECHO_RS_LIVE_FRESH_S
+    });
+
+    let configured_count = cfg.effective_server_count();
+    let live_len = live_fresh.map_or(0, |l| l.servers.len());
+    let total = configured_count.max(live_len);
+
+    let hz = if cfg.frame_hz == 180 { 180 } else { 120 };
+    let runtime = if sup.version.is_empty() {
+        format!("Echo-RS ({hz} Hz)")
+    } else {
+        format!("Echo-RS {} ({hz} Hz)", sup.version)
+    };
+
+    let mut servers = Vec::with_capacity(total);
+    for i in 0..total {
+        let live_inst = live_fresh.and_then(|l| {
+            l.servers
+                .iter()
+                .find(|s| s.instance as usize == i)
+                .or_else(|| l.servers.get(i))
+        });
+        let port = live_inst
+            .map(|l| l.port)
+            .filter(|&p| p > 0)
+            .unwrap_or_else(|| cfg.udp_port.saturating_add(i as u16));
+        let sess = live_inst.and_then(|l| l.session.as_ref());
+
+        let effective = if !sup_fresh {
+            EffectiveState::Stopped
+        } else {
+            match sup.state {
+                EchoRsSupervisorState::Stopped => EffectiveState::Stopped,
+                EchoRsSupervisorState::Starting | EchoRsSupervisorState::Updating => {
+                    EffectiveState::Starting
+                }
+                EchoRsSupervisorState::Backoff => EffectiveState::Backoff,
+                EchoRsSupervisorState::Failed => EffectiveState::Failed,
+                EchoRsSupervisorState::Draining => {
+                    if sess.is_some() {
+                        EffectiveState::Draining
+                    } else {
+                        EffectiveState::Stopping
+                    }
+                }
+                EchoRsSupervisorState::Running => {
+                    if sess.is_some() {
+                        if !cfg.want_running {
+                            EffectiveState::Draining
+                        } else {
+                            EffectiveState::InMatch
+                        }
+                    } else if !cfg.want_running {
+                        EffectiveState::Stopping
+                    } else {
+                        EffectiveState::Ready
+                    }
+                }
+            }
+        };
+
+        let alive = effective.is_live();
+        let in_match = matches!(effective, EffectiveState::InMatch | EffectiveState::Draining);
+        let queued_shutdown = matches!(effective, EffectiveState::Draining)
+            || (alive && effective == EffectiveState::Stopping);
+
+        let session_str = match sess {
+            Some(s) if alive => {
+                let players = s.players.len();
+                let mut parts = Vec::new();
+                if !s.mode.is_empty() {
+                    parts.push(s.mode.clone());
+                }
+                if !s.map.is_empty() {
+                    parts.push(s.map.clone());
+                }
+                parts.push(format!("{players}p"));
+                if !s.lobby.is_empty() {
+                    parts.push(s.lobby.clone());
+                }
+                parts.join(" · ")
+            }
+            _ => String::new(),
+        };
+
+        let uptime_s = if alive && sup.since > 0 {
+            (now - sup.since).max(0)
+        } else {
+            0
+        };
+        let next_start_in_s = if alive && sup.next_start > now {
+            sup.next_start - now
+        } else {
+            0
+        };
+
+        servers.push(ServerSnapshot {
+            name: format!("echo-rs-{}", i + 1),
+            port,
+            run: cfg.want_running,
+            regions: cfg.region.clone(),
+            guilds: cfg.guilds.clone(),
+            state: effective,
+            state_label: effective.label().to_string(),
+            alive,
+            in_match,
+            queued_shutdown,
+            public_ip: cfg.public_ip.clone(),
+            runtime: runtime.clone(),
+            session: session_str,
+            matches: 0,
+            restarts: sup.restarts,
+            registrations: 0,
+            uptime_s,
+            pid: if alive { sup.pid } else { 0 },
+            last_error: sup.last_error.clone(),
+            reason: String::new(),
+            next_start_in_s,
+            sign_in_url: String::new(),
+        });
+    }
+
+    let mut active_servers = 0;
+    let mut ready_servers = 0;
+    let mut in_match_servers = 0;
+    let mut draining_servers = 0;
+    let mut starting_servers = 0;
+    let mut stopping_servers = 0;
+    let mut error_servers = 0;
+    let mut stopped_servers = 0;
+
+    for s in &servers {
+        if s.alive {
+            active_servers += 1;
+        }
+        match s.state {
+            EffectiveState::Ready => ready_servers += 1,
+            EffectiveState::InMatch => in_match_servers += 1,
+            EffectiveState::Draining => draining_servers += 1,
+            EffectiveState::Starting | EffectiveState::AwaitingApproval => starting_servers += 1,
+            EffectiveState::Stopping => stopping_servers += 1,
+            EffectiveState::Backoff | EffectiveState::Failed => error_servers += 1,
+            EffectiveState::Stopped => stopped_servers += 1,
+        }
+    }
+
+    let state = if sup_fresh && sup.state == EchoRsSupervisorState::Failed {
+        HostState::Error
+    } else {
+        compute_host_state(
+            &servers,
+            active_servers,
+            ready_servers,
+            in_match_servers,
+            draining_servers,
+            starting_servers,
+            stopping_servers,
+            error_servers,
+        )
+    };
+
+    HostSnapshot {
+        timestamp: now,
+        data_dir: dir.display().to_string(),
+        data_dir_found: true,
+        backend: "echo_rs".into(),
+        supervisor_running,
+        state,
+        state_label: state.label().to_string(),
+        total_servers: servers.len(),
+        active_servers,
+        ready_servers,
+        in_match_servers,
+        draining_servers,
+        starting_servers,
+        stopping_servers,
+        error_servers,
+        stopped_servers,
+        total_matches: 0,
+        servers,
+    }
+}
+
+/// Reads the live snapshot of the legacy nEVR server host (`servers.json`) at `dir`.
+fn read_legacy_snapshot(dir: &Path, now: i64) -> HostSnapshot {
     let servers_json_path = dir.join("servers.json");
     let data_dir_found = dir.is_dir() && servers_json_path.is_file();
 
@@ -315,6 +748,11 @@ pub fn read_snapshot(dir: &Path, now: i64) -> HostSnapshot {
         timestamp: now,
         data_dir: dir.display().to_string(),
         data_dir_found,
+        backend: if data_dir_found {
+            "nevr".into()
+        } else {
+            "none".into()
+        },
         supervisor_running,
         state,
         state_label: state.label().to_string(),
@@ -539,35 +977,122 @@ pub fn send_control(dir: &Path, server_name: &str, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Queues ALL configured servers for graceful shutdown (sets `run = false`).
-/// Idle servers stop cleanly right away; servers currently in a match finish their match and stop.
+// ---- Echo-RS control helpers ----
+
+fn update_echo_rs_want_running(dir: &Path, want_running: bool) -> Result<Vec<String>> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("config.json");
+    let mut doc: Value = if path.is_file() {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON in {}", path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let obj = doc
+        .as_object_mut()
+        .context("config.json root must be a JSON object")?;
+    obj.insert("want_running".to_string(), Value::Bool(want_running));
+
+    let part = path.with_extension("json.part");
+    std::fs::write(&part, serde_json::to_string_pretty(&doc)?)
+        .with_context(|| format!("write {}", part.display()))?;
+    std::fs::rename(&part, &path).with_context(|| format!("replace {}", path.display()))?;
+
+    let cfg: EchoRsConfig = serde_json::from_value(doc).unwrap_or_default();
+    let count = cfg.effective_server_count();
+    Ok((1..=count).map(|i| format!("echo-rs-{i}")).collect())
+}
+
+fn send_echo_rs_control(dir: &Path, cmd: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("control"))
+        .with_context(|| format!("open {}", dir.join("control").display()))?;
+    writeln!(f, "{{\"cmd\":\"{cmd}\"}}")?;
+    Ok(())
+}
+
+/// Queues ALL configured servers for graceful shutdown.
+/// - Echo-RS: sets `want_running = false` in `config.json` and sends `{"cmd":"drain"}` to `control`.
+/// - Legacy nEVR: sets `run = false` in `servers.json`.
 pub fn queue_shutdown_all(dir: &Path) -> Result<Vec<String>> {
-    update_servers_run(dir, None, false)
-}
-
-/// Immediately shuts down ALL configured servers (sets `run = false` + writes `stop-now` to each).
-pub fn shutdown_now_all(dir: &Path) -> Result<Vec<String>> {
-    let names = update_servers_run(dir, None, false)?;
-    for name in &names {
-        let _ = send_control(dir, name, "stop-now");
+    match detect_backend(dir, now_unix()) {
+        BackendKind::EchoRs => {
+            let names = update_echo_rs_want_running(dir, false)?;
+            let _ = send_echo_rs_control(dir, "drain");
+            Ok(names)
+        }
+        _ => update_servers_run(dir, None, false),
     }
-    Ok(names)
 }
 
-/// Starts ALL configured servers (`run = true`) and spawns `EchoVR_Launcher --server-host` if needed.
+/// Immediately shuts down ALL configured servers.
+/// - Echo-RS: sets `want_running = false` in `config.json` and sends `{"cmd":"stop"}` to `control`.
+/// - Legacy nEVR: sets `run = false` in `servers.json` + writes `stop-now` to each `control` file.
+pub fn shutdown_now_all(dir: &Path) -> Result<Vec<String>> {
+    match detect_backend(dir, now_unix()) {
+        BackendKind::EchoRs => {
+            let names = update_echo_rs_want_running(dir, false)?;
+            let _ = send_echo_rs_control(dir, "stop");
+            Ok(names)
+        }
+        _ => {
+            let names = update_servers_run(dir, None, false)?;
+            for name in &names {
+                let _ = send_control(dir, name, "stop-now");
+            }
+            Ok(names)
+        }
+    }
+}
+
+/// Starts ALL configured servers and spawns `EchoVR_Launcher --server-host` if needed.
 pub fn start_all(dir: &Path, launcher_exe: Option<&Path>) -> Result<Vec<String>> {
-    let names = update_servers_run(dir, None, true)?;
-    ensure_supervisor_running(dir, launcher_exe)?;
-    Ok(names)
+    match detect_backend(dir, now_unix()) {
+        BackendKind::EchoRs => {
+            let names = update_echo_rs_want_running(dir, true)?;
+            ensure_supervisor_running(dir, launcher_exe)?;
+            send_echo_rs_control(dir, "start")?;
+            Ok(names)
+        }
+        _ => {
+            let names = update_servers_run(dir, None, true)?;
+            ensure_supervisor_running(dir, launcher_exe)?;
+            Ok(names)
+        }
+    }
 }
 
-/// Per-server action helper.
+/// Per-server action helper (on Echo-RS, all instances share one supervised pool).
 pub fn server_action(
     dir: &Path,
     name: &str,
     action: &str,
     launcher_exe: Option<&Path>,
 ) -> Result<()> {
+    if detect_backend(dir, now_unix()) == BackendKind::EchoRs {
+        match action {
+            "start" => {
+                start_all(dir, launcher_exe)?;
+            }
+            "queue_shutdown" => {
+                queue_shutdown_all(dir)?;
+            }
+            "stop_now" => {
+                shutdown_now_all(dir)?;
+            }
+            "restart" => {
+                let _ = send_echo_rs_control(dir, "stop");
+                start_all(dir, launcher_exe)?;
+            }
+            other => bail!("unknown server action '{other}'"),
+        }
+        return Ok(());
+    }
     match action {
         "start" => {
             update_servers_run(dir, Some(name), true)?;
@@ -809,5 +1334,104 @@ mod tests {
             let ctrl = std::fs::read_to_string(tmp.path().join("servers").join(name).join("control")).unwrap();
             assert_eq!(ctrl.trim(), "stop-now");
         }
+    }
+
+    #[test]
+    fn echo_rs_snapshot_and_controls_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_700_000_000;
+        std::fs::write(tmp.path().join("alive"), now.to_string()).unwrap();
+
+        let cfg = json!({
+            "server_count": 3,
+            "udp_port": 6792,
+            "frame_hz": 180,
+            "region": "us-central",
+            "guilds": "111,222",
+            "cheat_checks": "enforce",
+            "want_running": true
+        });
+        std::fs::write(
+            tmp.path().join("config.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        let sup = json!({
+            "state": "running",
+            "since": now - 600,
+            "updated": now - 2,
+            "pid": 4242,
+            "version": "v0.14.2",
+            "restarts": 1,
+            "last_error": ""
+        });
+        std::fs::write(
+            tmp.path().join("supervisor-status.json"),
+            serde_json::to_string_pretty(&sup).unwrap(),
+        )
+        .unwrap();
+
+        let live = json!({
+            "updated": now - 1,
+            "servers": [
+                {
+                    "instance": 0,
+                    "port": 6792,
+                    "session": {
+                        "mode": "echo_arena",
+                        "map": "mpl_arena_a",
+                        "lobby": "abc-123",
+                        "players": [{"name": "Alice"}, {"name": "Bob"}]
+                    }
+                },
+                { "instance": 1, "port": 6793, "session": null },
+                { "instance": 2, "port": 6794, "session": null }
+            ]
+        });
+        std::fs::write(
+            tmp.path().join("server-status.json"),
+            serde_json::to_string_pretty(&live).unwrap(),
+        )
+        .unwrap();
+
+        let snap = read_snapshot(tmp.path(), now);
+        assert_eq!(snap.backend, "echo_rs");
+        assert!(snap.data_dir_found);
+        assert!(snap.supervisor_running);
+        assert_eq!(snap.state, HostState::InMatch);
+        assert_eq!(snap.total_servers, 3);
+        assert_eq!(snap.active_servers, 3);
+        assert_eq!(snap.in_match_servers, 1);
+        assert_eq!(snap.ready_servers, 2);
+        assert_eq!(snap.servers[0].name, "echo-rs-1");
+        assert_eq!(snap.servers[0].port, 6792);
+        assert_eq!(snap.servers[0].runtime, "Echo-RS v0.14.2 (180 Hz)");
+        assert!(snap.servers[0].session.contains("echo_arena"));
+        assert!(snap.servers[0].session.contains("2p"));
+
+        // Queue shutdown -> want_running becomes false, other fields preserved, drain sent.
+        let names = queue_shutdown_all(tmp.path()).unwrap();
+        assert_eq!(names, vec!["echo-rs-1", "echo-rs-2", "echo-rs-3"]);
+        let saved_cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.path().join("config.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_cfg["want_running"], false);
+        assert_eq!(saved_cfg["frame_hz"], 180);
+        assert_eq!(saved_cfg["cheat_checks"], "enforce");
+        let ctrl = std::fs::read_to_string(tmp.path().join("control")).unwrap();
+        assert!(ctrl.contains(r#"{"cmd":"drain"}"#), "{ctrl}");
+
+        // Snapshot now reflects Draining on match 0 and Stopping on idle instances.
+        let snap2 = read_snapshot(tmp.path(), now);
+        assert_eq!(snap2.servers[0].state, EffectiveState::Draining);
+        assert_eq!(snap2.servers[1].state, EffectiveState::Stopping);
+        assert_eq!(snap2.state, HostState::Draining);
+        assert_eq!(snap2.draining_servers, 1);
+
+        // Shutdown now appends stop.
+        shutdown_now_all(tmp.path()).unwrap();
+        let ctrl2 = std::fs::read_to_string(tmp.path().join("control")).unwrap();
+        assert!(ctrl2.contains(r#"{"cmd":"stop"}"#), "{ctrl2}");
     }
 }

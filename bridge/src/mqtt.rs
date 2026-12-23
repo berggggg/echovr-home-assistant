@@ -311,6 +311,7 @@ impl ActiveSession {
         let state_topic = format!("{base}/state");
 
         let host_payload = json!({
+            "backend": snap.backend,
             "state": snap.state,
             "state_label": snap.state_label,
             "supervisor_running": snap.supervisor_running,

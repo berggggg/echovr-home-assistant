@@ -457,6 +457,12 @@ fn render_bridge_setup(ui: &mut Ui, s: &PluginState) {
 fn render_server_controls(ui: &mut Ui, s: &PluginState, busy: bool) {
     let host_state = text_at(&s.status, "host.state");
     let host_label = text_at(&s.status, "host.state_label");
+    let backend = text_at(&s.status, "host.backend");
+    let backend_label = match backend.as_str() {
+        "echo_rs" => "Echo-RS (Rust Server Host)",
+        "nevr" => "nEVR (Legacy Server Host)",
+        _ => "Not detected",
+    };
     let sup_running = at(&s.status, "host.supervisor_running")
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -495,6 +501,7 @@ fn render_server_controls(ui: &mut Ui, s: &PluginState, busy: bool) {
                 },
                 state_tone(&host_state),
             );
+            c.value("Backend", backend_label, false);
             c.value(
                 "Supervisor",
                 if sup_running { "Running" } else { "Stopped" },
@@ -507,10 +514,12 @@ fn render_server_controls(ui: &mut Ui, s: &PluginState, busy: bool) {
                 ),
                 false,
             );
-            c.value("Matches hosted", matches.to_string(), false);
+            if backend != "echo_rs" {
+                c.value("Matches hosted", matches.to_string(), false);
+            }
 
             if !data_found {
-                c.warn("Server Host data folder (servers.json) not found yet. Set up at least one server in the launcher's Server host tab.");
+                c.warn("Server Host data folder (config.json or servers.json) not found yet. Set up Rust Server Host or Server Host in the launcher first.");
             }
             if !s.action_error.is_empty() {
                 c.warn(s.action_error.clone());
@@ -537,6 +546,8 @@ fn render_server_controls(ui: &mut Ui, s: &PluginState, busy: bool) {
 }
 
 fn render_server_table(ui: &mut Ui, s: &PluginState, busy: bool) {
+    let backend = text_at(&s.status, "host.backend");
+    let is_echo_rs = backend == "echo_rs";
     let servers = at(&s.status, "host.servers")
         .and_then(Value::as_array)
         .cloned()
@@ -552,54 +563,71 @@ fn render_server_table(ui: &mut Ui, s: &PluginState, busy: bool) {
             let run = sv.get("run").and_then(Value::as_bool).unwrap_or(false);
             let alive = sv.get("alive").and_then(Value::as_bool).unwrap_or(false);
             let runtime = text_at(sv, "runtime");
+            let session = text_at(sv, "session");
             let public_ip = text_at(sv, "public_ip");
             let matches = sv.get("matches").and_then(Value::as_u64).unwrap_or(0);
             let restarts = sv.get("restarts").and_then(Value::as_u64).unwrap_or(0);
             let uptime_s = sv.get("uptime_s").and_then(Value::as_u64).unwrap_or(0);
             let last_error = text_at(sv, "last_error");
 
-            let mut info_parts = vec![format!("Port {port}")];
+            let mut info_parts = vec![format!("UDP {port}")];
             if !runtime.is_empty() {
-                info_parts.push(format!("nEVR {runtime}"));
+                if runtime.starts_with("Echo-RS") {
+                    info_parts.push(runtime);
+                } else {
+                    info_parts.push(format!("nEVR {runtime}"));
+                }
             }
 
             let mut detail_parts = Vec::new();
+            if alive && !session.is_empty() {
+                detail_parts.push(session);
+            }
             if alive && !public_ip.is_empty() {
                 detail_parts.push(format!("Registered at {public_ip}:{port}"));
             }
             if alive {
-                detail_parts.push(format!(
-                    "{matches} matches · {restarts} restarts · up {}",
-                    format_uptime(uptime_s)
-                ));
+                if is_echo_rs {
+                    detail_parts.push(format!(
+                        "{restarts} restarts · up {}",
+                        format_uptime(uptime_s)
+                    ));
+                } else {
+                    detail_parts.push(format!(
+                        "{matches} matches · {restarts} restarts · up {}",
+                        format_uptime(uptime_s)
+                    ));
+                }
             }
             if !last_error.is_empty() && matches!(state.as_str(), "failed" | "backoff") {
                 detail_parts.push(last_error);
             }
 
             let mut btns = Vec::new();
-            if !alive || !run {
-                btns.push(
-                    button("start", "Start")
-                        .primary()
-                        .enabled(!busy)
-                        .hint("Start this server instance"),
-                );
-            }
-            if alive && run {
-                btns.push(
-                    button("drain", "Queue Stop")
-                        .enabled(!busy)
-                        .hint("Stop when empty / after match"),
-                );
-            }
-            if alive {
-                btns.push(
-                    button("stop-now", "Stop Now")
-                        .danger()
-                        .enabled(!busy)
-                        .hint("Stop this server immediately"),
-                );
+            if !is_echo_rs {
+                if !alive || !run {
+                    btns.push(
+                        button("start", "Start")
+                            .primary()
+                            .enabled(!busy)
+                            .hint("Start this server instance"),
+                    );
+                }
+                if alive && run {
+                    btns.push(
+                        button("drain", "Queue Stop")
+                            .enabled(!busy)
+                            .hint("Stop when empty / after match"),
+                    );
+                }
+                if alive {
+                    btns.push(
+                        button("stop-now", "Stop Now")
+                            .danger()
+                            .enabled(!busy)
+                            .hint("Stop this server immediately"),
+                    );
+                }
             }
 
             Row {
@@ -615,18 +643,19 @@ fn render_server_table(ui: &mut Ui, s: &PluginState, busy: bool) {
         })
         .collect();
 
-    ui.card(
-        0,
-        "Server Instances",
-        "Each instance is automatically published as a sensor in Home Assistant.",
-        |c| {
-            c.table(
-                "servers",
-                rows,
-                "No server instances configured yet. Add servers in the launcher's Server host tab.",
-            );
-        },
-    );
+    let table_help = if is_echo_rs {
+        "Each Echo-RS instance is automatically published as a sensor in Home Assistant. Use the host controls above to start, drain, or stop the Echo-RS pool."
+    } else {
+        "Each instance is automatically published as a sensor in Home Assistant."
+    };
+
+    ui.card(0, "Server Instances", table_help, |c| {
+        c.table(
+            "servers",
+            rows,
+            "No server instances configured yet. Configure Rust Server Host or Server Host in the launcher.",
+        );
+    });
 }
 
 fn render_right_panel(ui: &mut Ui, s: &PluginState, busy: bool) {
